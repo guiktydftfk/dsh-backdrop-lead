@@ -69,6 +69,19 @@ window.__ModuleLoader__.load({
       '  background-color: transparent !important;',
       '  background-image: none !important;',
       '}',
+      // The shell columns are cleared by the script too, but a freshly mounted
+      // column paints its own fill for one frame before that pass runs — visible as
+      // a wallpaper blink when switching conversations. Clearing them from the
+      // stylesheet makes them transparent from their very first paint. The paint
+      // targets (`#root`, html, body) use inline `!important`, which wins over this.
+      '[class*="centerCol"],',
+      '[class*="rightbarCol"],',
+      '[class*="sidebarCol"],',
+      '[class*="_frame"],',
+      '#root {',
+      '  background-color: transparent !important;',
+      '  background-image: none !important;',
+      '}',
     ].join('\n');
 
     const DICT = {
@@ -305,6 +318,10 @@ window.__ModuleLoader__.load({
     let paintedHost = null;
     // html/body painted for full-viewport coverage, with their original values.
     const paintedRoots = [];
+    // Last background signature written per element. Writing the same value twice
+    // still touches the style attribute, and the surface observer listens to
+    // `style` — so an unchanged repaint would feed the scrub loop forever. Skip it.
+    const paintCache = new WeakMap();
 
     function findHostElement() {
       if (typeof document === 'undefined') return null;
@@ -318,22 +335,30 @@ window.__ModuleLoader__.load({
       }
     }
 
-    // Pre-blurred copies are cached per (image, radius): the browser then paints a
-    // plain image instead of running a GPU blur over the whole viewport, and the
-    // host background can carry the blur at all (a background-image cannot be
-    // filtered on its own).
+    // Pre-blurred copies are cached per (image content, radius): the browser then
+    // paints a plain image instead of running a GPU blur over the whole viewport,
+    // and the host background can carry the blur at all (a background-image cannot
+    // be filtered on its own). The ORIGINAL key used the payload length, which
+    // collides between two different pictures of equal size — the new picture then
+    // reused the previous blur. The content token fixes that.
     let hostBlurCache = { key: null, url: null };
     let hostBlurPending = null;
+    let hostBlurWanted = null;
 
     function blurredImageUrl(image, blur, onReady) {
-      const key = String(blur) + '|' + String(image ? image.length : 0);
+      const token = imageToken(image);
+      const key = token + '|' + String(blur);
+      hostBlurWanted = key;
       if (hostBlurCache.key === key) return hostBlurCache.url;
       if (hostBlurPending === key) return null;
       hostBlurPending = key;
       try {
         const img = new Image();
         img.onload = () => {
-          hostBlurPending = null;
+          if (hostBlurPending === key) hostBlurPending = null;
+          // The picture may have changed while this one decoded: drop the result
+          // instead of painting a stale blur over the new artwork.
+          if (hostBlurWanted !== key) return;
           try {
             const naturalWidth = img.naturalWidth || 1600;
             const naturalHeight = img.naturalHeight || 900;
@@ -392,6 +417,10 @@ window.__ModuleLoader__.load({
           : (paintedFit === 'tile' ? 'auto, auto' : 'cover, cover');
         const repeat = paintedFit === 'tile' ? 'repeat, repeat' : 'no-repeat, no-repeat';
         const color = paintedFit === 'contain' && isRoot === true ? solidBase : 'transparent';
+        // Unchanged paint is a no-op, and skipping it keeps our own style writes
+        // from feeding the surface observer (which would re-run the scrub forever).
+        const signature = paintedBackground + '\u0001' + size + '\u0001' + repeat + '\u0001' + color;
+        if (paintCache.get(node) === signature) return;
         try {
           if (typeof node.style.setProperty === 'function') {
             node.style.setProperty('background-image', paintedBackground, 'important');
@@ -406,6 +435,7 @@ window.__ModuleLoader__.load({
             node.style.backgroundRepeat = repeat;
             node.style.backgroundColor = color;
           }
+          paintCache.set(node, signature);
         } catch (error) {
           // A locked-down element keeps its own paint.
         }
@@ -453,11 +483,21 @@ window.__ModuleLoader__.load({
         } catch (error) {
           // ignore: selector unsupported
         }
-        // Also cover the whole viewport. The host box does not always reach the
-        // window edges, and a transparent document would show the window's own
-        // background there — the black bars along the bottom edges.
-        for (const root of [document.documentElement, document.body]) {
-          if (!root || !root.style) continue;
+        // Also cover the whole viewport AND the stable React root. The host box does
+        // not always reach the window edges (black bars), and the shell can replace
+        // the host element while switching conversations — `#root` survives that
+        // swap, so painting it keeps the wallpaper from blinking.
+        const shellRoots = [];
+        const documentRoot = document.documentElement || null;
+        const bodyRoot = document.body || null;
+        const reactRoot = typeof document.getElementById === 'function' ? document.getElementById('root') : null;
+        for (const root of [documentRoot, bodyRoot, reactRoot]) {
+          if (!root || root === host) continue;
+          if (shellRoots.indexOf(root) !== -1) continue;
+          shellRoots.push(root);
+        }
+        for (const root of shellRoots) {
+          if (!root.style) continue;
           try {
             if (!paintedRoots.some((saved) => saved.node === root)) {
               paintedRoots.push({
@@ -580,16 +620,26 @@ window.__ModuleLoader__.load({
     /**
      * Short token for an image payload, so the self-check can prove whether the
      * desktop repainted with the *new* picture after an upload.
+     *
+     * The payload is a base64 string that can be hundreds of kilobytes, and this
+     * runs on every paint — including each slider tick. Memoise the last result so
+     * an unchanged picture costs a string identity check instead of a full hash.
      */
+    let lastTokenInput = null;
+    let lastTokenValue = 'none';
+
     function imageToken(text) {
       const value = String(text || '');
       if (value === '') return 'none';
+      if (value === lastTokenInput) return lastTokenValue;
       let hash = 2166136261;
       for (let index = 0; index < value.length; index += 1) {
         hash ^= value.charCodeAt(index);
         hash = Math.imul(hash, 16777619);
       }
-      return (hash >>> 0).toString(16).slice(0, 8) + ':' + value.length;
+      lastTokenInput = value;
+      lastTokenValue = (hash >>> 0).toString(16).slice(0, 8) + ':' + value.length;
+      return lastTokenValue;
     }
 
     /** Repaint hook, wired by apply() so uploads can force a fresh paint. */
@@ -969,6 +1019,7 @@ window.__ModuleLoader__.load({
         push('host element', diagnostics.hostFound ? diagnostics.hostLabel : 'NOT FOUND');
         push('host background', diagnostics.hostBg);
         push('composer card', diagnostics.composer + ' (switch ' + (state.composerOpaque !== false ? 'on' : 'off') + ')');
+        push('composer target', diagnostics.composerTarget || 'none');
         push('image fit', state.fit || DEFAULTS.fit);
         push('paints', paintStats.paints
           + ' | paint ' + paintStats.paintToken
@@ -1026,6 +1077,7 @@ window.__ModuleLoader__.load({
       stripMarked: 0,
       barsMarked: 0,
       composer: 'off',
+      composerTarget: '',
       fit: 'cover',
     };
 
@@ -1148,11 +1200,21 @@ window.__ModuleLoader__.load({
        * until the next module reload.
        */
       /** Mark one element transparent (idempotent) and remember its inline values. */
+      /** True when the artwork is painted on this element (host or shell root). */
+      function isPaintedTarget(element) {
+        if (!element) return false;
+        if (element === paintedHost) return true;
+        for (const saved of paintedRoots) {
+          if (saved.node === element) return true;
+        }
+        return false;
+      }
+
       function markElement(element) {
         if (!element) return;
         // Never clear an element the artwork is painted ON: its background-image
         // is the artwork, and a `none !important` here would erase it.
-        if (element === paintedHost) return;
+        if (isPaintedTarget(element)) return;
         // The opaque composer card is an explicit user choice; keep its fill.
         if (opaqueComposer && element === opaqueComposer.element) return;
         try {
@@ -1248,7 +1310,7 @@ window.__ModuleLoader__.load({
           } catch (error) {
             // ignore: keep walking
           }
-          node = node.parentElement;
+          node = node.parentElement || node.parentNode;
           depth += 1;
         }
         return false;
@@ -1263,9 +1325,76 @@ window.__ModuleLoader__.load({
        * dialogs (z-index >= 1, fixed/shadow roots) and translucent scrims
        * (alpha < 1) untouched, so the settings panel itself never goes see-through.
        */
-      function markLargeOpaqueSurfaces() {
-        if (typeof document === 'undefined' || !document.body) return 0;
-        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return 0;
+      /** The sidebar column, if the shell is mounted. */
+      function findSidebar() {
+        if (typeof document === 'undefined') return null;
+        try {
+          return document.querySelector('[data-slot="sidebar"]')
+            || document.querySelector('[class*="sidebarCol"]')
+            || null;
+        } catch (error) {
+          return null;
+        }
+      }
+
+      /** Rules every scrub pass shares: never touch dialogs, settings or overlays. */
+      function isExcludedSurface(element) {
+        if (isDialogElement(element)) return true;
+        if (isInsideFloatingLayer(element)) return true;
+        if (containsSettings(element)) return true;
+        return false;
+      }
+
+      /** True when `element` is `ancestor` or a descendant of it. */
+      function isInsideTree(element, ancestor) {
+        if (!element || !ancestor) return false;
+        if (element === ancestor) return true;
+        try {
+          if (typeof ancestor.contains === 'function') return ancestor.contains(element);
+        } catch (error) {
+          // fall through to the parent walk
+        }
+        let node = element.parentElement || element.parentNode;
+        let depth = 0;
+        while (node && depth < 60) {
+          if (node === ancestor) return true;
+          node = node.parentElement;
+          depth += 1;
+        }
+        return false;
+      }
+
+      /** Interactive rows keep their hover/focus fills. */
+      function isInteractiveRow(element) {
+        try {
+          if (element.closest && element.closest('button')) return true;
+          if (element.tagName && String(element.tagName).toLowerCase() === 'button') return true;
+        } catch (error) {
+          // treat as non-interactive
+        }
+        return false;
+      }
+
+      /**
+       * One DOM pass for every surface rule.
+       *
+       * The rules used to live in four separate functions, each doing its own
+       * `querySelectorAll('body *')` plus a rect and a computed-style read per
+       * element — four layout/style walks on every mutation. They are now judged
+       * from a single rect + computed-style read, and elements that cannot match
+       * any rule are rejected before the (expensive) computed-style read.
+       *
+       * Rules, in priority order:
+       *  1. sidebar column and the fills/bands inside it (narrow, so the area rule
+       *     never reaches it)
+       *  2. gradient fade bars anchored to the bottom edge (composer seat, footer)
+       *  3. large opaque surfaces (>= 40% of the viewport)
+       *  4. long thin opaque strips (wide-short / tall-narrow)
+       */
+      function sweepSurfaces() {
+        const counts = { measured: 0, sidebar: 0, strip: 0, bars: 0 };
+        if (typeof document === 'undefined' || !document.body) return counts;
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return counts;
         const viewportWidth = window.innerWidth || 1280;
         const viewportHeight = window.innerHeight || 800;
         const viewportArea = viewportWidth * viewportHeight;
@@ -1275,8 +1404,19 @@ window.__ModuleLoader__.load({
         } catch (error) {
           candidates = [];
         }
-        let marked = 0;
-        // A bounded scan: enough to cover a normal shell, cheap enough to repeat.
+        const sidebar = findSidebar();
+        let sidebarRect = null;
+        if (sidebar) {
+          try {
+            sidebarRect = sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
+          } catch (error) {
+            sidebarRect = null;
+          }
+          markElement(sidebar);
+          counts.sidebar += 1;
+        }
+        const sidebarWidth = sidebarRect ? sidebarRect.width : 0;
+        const sidebarBottom = sidebarRect ? sidebarRect.bottom : 0;
         const limit = Math.min(candidates.length, 4000);
         for (let index = 0; index < limit; index += 1) {
           const element = candidates[index];
@@ -1287,221 +1427,66 @@ window.__ModuleLoader__.load({
           } catch (error) {
             continue;
           }
-          if (rect.width * rect.height < viewportArea * 0.4) continue;
-          let computed;
-          try {
-            computed = window.getComputedStyle(element);
-          } catch (error) {
-            continue;
-          }
-          if (!isFullyOpaque(computed.backgroundColor)) continue;
-          // Protection comes from identity, not z-index: a large opaque strip can
-          // legitimately carry a z-index (the empty-tab host does, and excluding it
-          // left a black bar at the bottom edge).
-          if (isDialogElement(element)) continue;
-          if (isInsideFloatingLayer(element)) continue;
-          // Settings content (Account, Models, Plugins, ...) lives in the panel;
-          // clearing a container that holds it made Account unreachable. Skip any
-          // element that contains or belongs to the settings section.
-          if (containsSettings(element)) continue;
-          if (computed.opacity !== '' && Number.parseFloat(computed.opacity) < 0.99) continue;
-          markElement(element);
-          marked += 1;
-        }
-        return marked;
-      }
-
-      /**
-       * Clear the sidebar column and the fills inside it.
-       *
-       * The sidebar is its own narrow column (roughly a fifth of the viewport), so
-       * the "large surface" measurement never reaches it, and it paints its own
-       * fill plus a fading strip inside the workspaces region.
-       */
-      function markSidebarSurfaces() {
-        if (typeof document === 'undefined') return 0;
-        let sidebar = null;
-        try {
-          sidebar = document.querySelector('[data-slot="sidebar"]')
-            || document.querySelector('[class*="sidebarCol"]')
-            || null;
-        } catch (error) {
-          sidebar = null;
-        }
-        if (!sidebar) return 0;
-        markElement(sidebar);
-        let marked = 1;
-        let nodes = [];
-        try {
-          nodes = Array.from(sidebar.querySelectorAll('*'));
-        } catch (error) {
-          nodes = [];
-        }
-        const limit = Math.min(nodes.length, 1500);
-        for (let index = 0; index < limit; index += 1) {
-          const element = nodes[index];
-          let computed;
-          try {
-            computed = window.getComputedStyle(element);
-          } catch (error) {
-            continue;
-          }
-          if (!isFullyOpaque(computed.backgroundColor)) continue;
-          if (isDialogElement(element)) continue;
-          if (isInsideFloatingLayer(element)) continue;
-          // Keep interactive rows: hover/focus fills belong to the control.
-          try {
-            if (element.closest && element.closest('button')) continue;
-            if (element.tagName && String(element.tagName).toLowerCase() === 'button') continue;
-          } catch (error) {
-            // keep going
-          }
-          markElement(element);
-          marked += 1;
-        }
-        // The bottom bar of the workspace list is often semi-transparent, a
-        // gradient, or painted by a pseudo element — so it survives the opaque
-        // check above. Sweep it by geometry instead: any short band near the
-        // sidebar's bottom edge loses its paint (interactive rows are kept).
-        try {
-          const sidebarRect = sidebar.getBoundingClientRect ? sidebar.getBoundingClientRect() : null;
-          const sidebarBottom = sidebarRect ? sidebarRect.bottom : 0;
-          const sidebarWidth = sidebarRect ? sidebarRect.width : 0;
-          const viewportHeight = (typeof window !== 'undefined' && window.innerHeight) || 800;
-          for (let index = 0; index < limit; index += 1) {
-            const element = nodes[index];
-            if (!element.getBoundingClientRect) continue;
-            let rect;
-            try {
-              rect = element.getBoundingClientRect();
-            } catch (error) {
-              continue;
-            }
-            if (rect.height > 90) continue;
-            if (sidebarWidth > 0 && rect.width < sidebarWidth * 0.5) continue;
-            const nearBottom = sidebarBottom > 0
-              ? rect.bottom >= sidebarBottom - 160
-              : rect.bottom >= viewportHeight - 200;
-            if (!nearBottom) continue;
-            if (isDialogElement(element)) continue;
-            if (isInsideFloatingLayer(element)) continue;
-            // Never strip an interactive row: it needs its own hover/focus fill.
-            try {
-              if (element.closest && element.closest('button')) continue;
-              if (element.tagName && String(element.tagName).toLowerCase() === 'button') continue;
-            } catch (error) {
-              // keep going: geometry rules still apply
-            }
-            markElement(element);
-            marked += 1;
-          }
-        } catch (error) {
-          // ignore: geometry sweep is best-effort
-        }
-        return marked;
-      }
-
-      /**
-       * Clear long thin opaque strips.
-       *
-       * A bottom bar is only a few percent of the viewport by area, so the
-       * "large surface" rule never sees it — yet it shows as a black bar across
-       * the workspace and conversation bottoms. Width/height thresholds are kept
-       * conservative (60% of the viewport on the long axis) so ordinary controls
-       * and the composer are not touched.
-       */
-      function markStripSurfaces() {
-        if (typeof document === 'undefined' || !document.body) return 0;
-        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return 0;
-        const viewportWidth = window.innerWidth || 1280;
-        const viewportHeight = window.innerHeight || 800;
-        let candidates = [];
-        try {
-          candidates = Array.from(document.querySelectorAll('body *'));
-        } catch (error) {
-          candidates = [];
-        }
-        let marked = 0;
-        const limit = Math.min(candidates.length, 4000);
-        for (let index = 0; index < limit; index += 1) {
-          const element = candidates[index];
-          if (!element || !element.getBoundingClientRect) continue;
-          let rect;
-          try {
-            rect = element.getBoundingClientRect();
-          } catch (error) {
-            continue;
-          }
+          const area = rect.width * rect.height;
+          const large = area >= viewportArea * 0.4;
           const wideStrip = rect.height <= 160 && rect.width >= viewportWidth * 0.6;
           const tallStrip = rect.width <= 160 && rect.height >= viewportHeight * 0.6;
-          if (!wideStrip && !tallStrip) continue;
+          const bottomBar = rect.width >= viewportWidth * 0.2
+            && rect.height <= 260
+            && rect.bottom >= viewportHeight - 300;
+          let insideSidebar = false;
+          if (sidebar) {
+            try {
+              insideSidebar = isInsideTree(element, sidebar);
+            } catch (error) {
+              insideSidebar = false;
+            }
+          }
+          const sidebarBand = insideSidebar
+            && rect.height <= 90
+            && (sidebarWidth === 0 || rect.width >= sidebarWidth * 0.5)
+            && (sidebarBottom > 0
+              ? rect.bottom >= sidebarBottom - 160
+              : rect.bottom >= viewportHeight - 200);
+          // Reject cheaply, before the expensive computed-style read.
+          if (!large && !wideStrip && !tallStrip && !bottomBar && !insideSidebar) continue;
           let computed;
           try {
             computed = window.getComputedStyle(element);
           } catch (error) {
             continue;
           }
-          if (!isFullyOpaque(computed.backgroundColor)) continue;
-          if (isDialogElement(element)) continue;
-          if (isInsideFloatingLayer(element)) continue;
-          if (containsSettings(element)) continue;
-          markElement(element);
-          marked += 1;
-        }
-        return marked;
-      }
+          const excluded = isExcludedSurface(element);
 
-      /**
-       * Clear the gradient fade bars that sit at the bottom of a column.
-       *
-       * The composer seat and the sidebar footer draw a `linear-gradient` that
-       * fades to the theme base colour. With the artwork behind them, that fade
-       * reads as a hard-edged black bar along the workspace and conversation
-       * bottoms. Only the gradient is removed (layout and the composer's own
-       * solid card stay), so text keeps its contrast.
-       */
-      function markBottomGradientBars() {
-        if (typeof document === 'undefined' || !document.body) return 0;
-        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return 0;
-        const viewportWidth = window.innerWidth || 1280;
-        const viewportHeight = window.innerHeight || 800;
-        let candidates = [];
-        try {
-          candidates = Array.from(document.querySelectorAll('body *'));
-        } catch (error) {
-          candidates = [];
-        }
-        let marked = 0;
-        const limit = Math.min(candidates.length, 4000);
-        for (let index = 0; index < limit; index += 1) {
-          const element = candidates[index];
-          if (!element || !element.getBoundingClientRect) continue;
-          let rect;
-          try {
-            rect = element.getBoundingClientRect();
-          } catch (error) {
-            continue;
+          // 1. Sidebar fills and the fade band at the bottom of the column.
+          if (insideSidebar && (isFullyOpaque(computed.backgroundColor) || sidebarBand)) {
+            if (!excluded && !isInteractiveRow(element)) {
+              markElement(element);
+              counts.sidebar += 1;
+              continue;
+            }
           }
-          // A bar: wide enough to read as a band, short enough to be a fade, and
-          // anchored to the bottom edge of the viewport.
-          if (rect.width < viewportWidth * 0.2) continue;
-          if (rect.height > 260) continue;
-          if (rect.bottom < viewportHeight - 300) continue;
-          let computed;
-          try {
-            computed = window.getComputedStyle(element);
-          } catch (error) {
-            continue;
+
+          // 2. Gradient fade bars anchored to the bottom edge.
+          if (bottomBar) {
+            const image = String(computed.backgroundImage || '');
+            if (image !== '' && image !== 'none' && image.indexOf('gradient') !== -1 && !excluded) {
+              markElement(element);
+              counts.bars += 1;
+              continue;
+            }
           }
-          const image = String(computed.backgroundImage || '');
-          if (image === '' || image === 'none' || image.indexOf('gradient') === -1) continue;
-          if (isDialogElement(element)) continue;
-          if (isInsideFloatingLayer(element)) continue;
-          if (containsSettings(element)) continue;
-          markElement(element);
-          marked += 1;
+
+          // 3/4. Large opaque surfaces and long thin opaque strips.
+          if ((large || wideStrip || tallStrip) && isFullyOpaque(computed.backgroundColor)) {
+            if (excluded) continue;
+            if (computed.opacity !== '' && Number.parseFloat(computed.opacity) < 0.99) continue;
+            markElement(element);
+            if (large) counts.measured += 1;
+            else counts.strip += 1;
+          }
         }
-        return marked;
+        return counts;
       }
 
       function markOpaqueSurfaces() {
@@ -1523,10 +1508,8 @@ window.__ModuleLoader__.load({
           found = [];
         }
         for (const element of found) markElement(element);
-        const measured = markLargeOpaqueSurfaces();
-        const sidebarMarked = markSidebarSurfaces();
-        const stripMarked = markStripSurfaces();
-        const barsMarked = markBottomGradientBars();
+        // All four surface rules now run in one DOM pass (see sweepSurfaces).
+        const counts = sweepSurfaces();
         // Anything that ended up inside an open dialog is given back immediately.
         const restoredFromDialog = restoreInsideDialogs();
         // The composer switch is applied after every scrub pass: the card looks
@@ -1535,16 +1518,16 @@ window.__ModuleLoader__.load({
         if (current && current.composerOpaque !== false) {
           markComposerOpaque();
         }
-        diagnostics.surfaces = found.length + measured + sidebarMarked + stripMarked + barsMarked - restoredFromDialog;
-        diagnostics.measured = measured;
-        diagnostics.sidebarMarked = sidebarMarked;
-        diagnostics.stripMarked = stripMarked;
-        diagnostics.barsMarked = barsMarked;
+        diagnostics.surfaces = found.length + counts.measured + counts.sidebar
+          + counts.strip + counts.bars - restoredFromDialog;
+        diagnostics.measured = counts.measured;
+        diagnostics.sidebarMarked = counts.sidebar;
+        diagnostics.stripMarked = counts.strip;
+        diagnostics.barsMarked = counts.bars;
         // The app shell can be replaced wholesale by a re-render; the painted host
         // then no longer exists, so re-resolve and repaint onto the live element.
-        if (typeof paintHost === 'function') {
-          const snapshot = store.get();
-          if (snapshot && snapshot.image) paintHost(snapshot, baseRgb());
+        if (typeof paintHost === 'function' && current && current.image) {
+          paintHost(current, baseRgb());
         }
       }
 
@@ -1582,11 +1565,105 @@ window.__ModuleLoader__.load({
         settleTicks = 0;
       }
 
+      let fastFrame = null;
+      /**
+       * Repaint on the very next frame when the shell swapped its host element.
+       * Switching conversations re-renders the shell; waiting for the 120ms scrub
+       * debounce made the wallpaper blink out for a frame or two.
+       */
+      function scheduleFastRepaint() {
+        if (fastFrame !== null) return;
+        const run = () => {
+          fastFrame = null;
+          try {
+            const snapshot = store.get();
+            if (!snapshot || !snapshot.image) return;
+            paintHost(snapshot, baseRgb());
+            // A host swap usually comes with a composer re-mount; keep the solid
+            // card solid instead of letting it flash transparent for a frame.
+            if (snapshot.composerOpaque !== false) markComposerOpaque();
+          } catch (error) {
+            // best-effort: the debounced scrub still runs
+          }
+        };
+        if (typeof window !== 'undefined' && typeof window.requestAnimationFrame === 'function') {
+          fastFrame = window.requestAnimationFrame(run);
+        } else if (typeof window !== 'undefined' && typeof window.setTimeout === 'function') {
+          fastFrame = window.setTimeout(run, 16);
+        }
+      }
+
+      /**
+       * Clear opaque fills on freshly mounted shell nodes right away.
+       *
+       * MutationObserver callbacks run as microtasks, before the browser paints, so
+       * clearing here means a new column never gets to show an opaque frame while
+       * switching conversations — the cause of the one-frame wallpaper blink.
+       * Bounded by a node budget so a huge insert cannot stall the frame.
+       */
+      function clearFreshSubtree(root, budget) {
+        if (!root || budget.left <= 0) return;
+        if (typeof window === 'undefined' || typeof window.getComputedStyle !== 'function') return;
+        const queue = [root];
+        while (queue.length > 0 && budget.left > 0) {
+          const node = queue.shift();
+          budget.left -= 1;
+          if (!node || node.nodeType === 3) continue;
+          // The solid composer card is an explicit user choice, not a background
+          // surface: never clear it here (it is re-solidified right after anyway).
+          if (opaqueComposer && node === opaqueComposer.element) continue;
+          try {
+            const computed = window.getComputedStyle(node);
+            const opaque = isFullyOpaque(computed.backgroundColor);
+            const gradient = String(computed.backgroundImage || '').indexOf('gradient') !== -1;
+            if ((opaque || gradient) && !isExcludedSurface(node) && !isInteractiveRow(node)) {
+              markElement(node);
+            }
+          } catch (error) {
+            // keep walking
+          }
+          const children = node.childNodes || [];
+          for (let index = 0; index < children.length; index += 1) {
+            const child = children[index];
+            if (child && child.nodeType !== 3) queue.push(child);
+          }
+        }
+      }
+
       function watchSurfaces() {
         if (surfaceObserver || typeof MutationObserver === 'undefined') return;
         const target = document.documentElement || document.body;
         if (!target) return;
-        surfaceObserver = new MutationObserver(() => {
+        surfaceObserver = new MutationObserver((records) => {
+          // 1. Clear newly mounted surfaces before this frame paints.
+          const budget = { left: 200 };
+          for (const record of records || []) {
+            const added = record && record.addedNodes;
+            if (!added) continue;
+            for (let index = 0; index < added.length && budget.left > 0; index += 1) {
+              clearFreshSubtree(added[index], budget);
+            }
+          }
+          // 1b. A freshly mounted composer card is translucent until the next scrub
+          // re-solids it — one visible transparent frame. Re-solidify it inside this
+          // same microtask, before the frame paints.
+          const switchState = store.get();
+          if (switchState && switchState.composerOpaque !== false) {
+            try {
+              markComposerOpaque();
+            } catch (error) {
+              // best-effort
+            }
+          }
+          // 2. A host swap disconnects the painted element: repaint immediately
+          // instead of waiting for the debounced scrub.
+          const liveHost = findHostElement();
+          const hostSwapped = !liveHost
+            || (paintedHost !== null && (liveHost !== paintedHost || paintedHost.isConnected === false));
+          if (hostSwapped) {
+            const snapshot = store.get();
+            if (snapshot && snapshot.image) scheduleFastRepaint();
+          }
           if (observerTimer !== null) return;
           observerTimer = (typeof window !== 'undefined' && typeof window.setTimeout === 'function')
             ? window.setTimeout(() => {
@@ -1724,7 +1801,8 @@ window.__ModuleLoader__.load({
           // Only the composer lives in the lower part of the window.
           if (fieldRect.top < viewportHeight * 0.4) continue;
           let node = field;
-          for (let depth = 0; depth < 10; depth += 1) {
+          const candidates = [];
+          for (let depth = 0; depth < 14; depth += 1) {
             node = node.parentElement;
             if (!node || node === document.body || !node.getBoundingClientRect) break;
             let rect;
@@ -1733,49 +1811,85 @@ window.__ModuleLoader__.load({
             } catch (error) {
               continue;
             }
+            // Climbing stops once the ancestor is taller than the card shape.
+            if (rect.height > 360) break;
             if (rect.width < viewportWidth * 0.3) continue;
-            if (rect.height < 44 || rect.height > 360) continue;
+            if (rect.height < 44) continue;
             if (rect.bottom > viewportHeight + 8) continue;
-            return node;
+            // A re-mounted composer leaves the previous card detached; never
+            // re-solidify a node that is no longer in the document.
+            if (node.isConnected === false) continue;
+            candidates.push(node);
           }
+          if (candidates.length === 0) continue;
+          // Prefer a class that names the composer card itself (but not its "seat"
+          // wrapper), and require that the element actually paints a fill: a big
+          // dock wrapper can also match the name but keeps a transparent background,
+          // and solidifying it painted a black band under the input.
+          const paintsFill = (element) => {
+            try {
+              const computed = window.getComputedStyle(element);
+              const color = String(computed.backgroundColor || '').trim();
+              const hasColor = color !== '' && color !== 'transparent' && color !== 'rgba(0, 0, 0, 0)';
+              const image = String(computed.backgroundImage || '');
+              const hasImage = image !== '' && image !== 'none';
+              return hasColor || hasImage;
+            } catch (error) {
+              return false;
+            }
+          };
+          // Outer wrappers around the input (seat/dock/container/… ) also paint a
+          // fill, and solidifying one of those painted a black band under the input
+          // on cold start, before the card itself was mounted. They are dropped
+          // entirely: when only wrappers are present the pass simply waits for the
+          // card to mount.
+          const allowed = candidates.filter((candidate) => {
+            const className = String(candidate.className || '');
+            return !/(seat|dock|container|wrapper|panel|area|region|bar|strip|footer|toolbar)/i.test(className);
+          });
+          if (allowed.length === 0) return null;
+          let hinted = null;
+          let fallback = null;
+          for (const candidate of allowed) {
+            if (!paintsFill(candidate)) continue;
+            if (!fallback) fallback = candidate;
+            if (/(composer|prompt|editor)/i.test(String(candidate.className || ''))) {
+              // Innermost name match wins: the card sits closest to the text field.
+              hinted = candidate;
+              break;
+            }
+          }
+          const chosen = hinted || fallback || allowed[0];
+          if (chosen) {
+            try {
+              const rect = chosen.getBoundingClientRect();
+              diagnostics.composerTarget = String(chosen.className || chosen.tagName || '?')
+                + ' [' + Math.round(rect.width) + 'x' + Math.round(rect.height) + ']';
+            } catch (error) {
+              diagnostics.composerTarget = 'unreadable';
+            }
+          }
+          return chosen;
         }
         return null;
       }
 
-      function markComposerOpaque() {
-        const card = findComposerCard();
-        if (!card) {
-          diagnostics.composer = 'not found';
-          return 0;
-        }
-        if (opaqueComposer && opaqueComposer.element !== card) restoreOpaqueComposer();
-        if (opaqueComposer && opaqueComposer.element === card) {
-          diagnostics.composer = 'opaque';
-          return 1;
-        }
-        const inline = card.style;
-        if (!inline) return 0;
-        const rgb = baseRgb();
-        const solid = 'rgb(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ')';
-        opaqueComposer = {
-          element: card,
+      // Every element ever solidified. Text growth can change which wrapper looks
+      // like "the card", and restoring only the current one left the older wrapper
+      // stuck opaque (the "only the lines with text stay opaque" bug).
+      let opaqueComposerHistory = [];
+
+      function captureComposerInline(element) {
+        const inline = element && element.style;
+        if (!inline) return null;
+        return {
+          element,
           color: inline.backgroundColor || '',
           image: inline.backgroundImage || '',
         };
-        try {
-          inline.setProperty('background-color', solid, 'important');
-          inline.setProperty('background-image', 'none', 'important');
-          diagnostics.composer = 'opaque';
-        } catch (error) {
-          diagnostics.composer = 'write failed';
-        }
-        return 1;
       }
 
-      function restoreOpaqueComposer() {
-        const saved = opaqueComposer;
-        opaqueComposer = null;
-        diagnostics.composer = 'off';
+      function restoreComposerEntry(saved) {
         if (!saved || !saved.element) return;
         try {
           const inline = saved.element.style;
@@ -1787,6 +1901,59 @@ window.__ModuleLoader__.load({
         } catch (error) {
           // best-effort restore
         }
+      }
+
+      function markComposerOpaque() {
+        const card = findComposerCard();
+        if (!card) {
+          diagnostics.composer = 'not found';
+          return 0;
+        }
+        // Any earlier card (or inner wrapper picked before the text grew) is now
+        // stale: give its own inline values back so no opaque patch remains.
+        if (opaqueComposerHistory.length > 0) {
+          for (const saved of opaqueComposerHistory) {
+            if (saved.element !== card) restoreComposerEntry(saved);
+          }
+          opaqueComposerHistory = opaqueComposerHistory.filter((saved) => saved.element === card);
+        }
+        const existing = opaqueComposerHistory.find((saved) => saved.element === card);
+        if (existing) {
+          opaqueComposer = existing;
+          const solidExisting = 'rgb(' + baseRgb().join(', ') + ')';
+          try {
+            card.style.setProperty('background-color', solidExisting, 'important');
+            card.style.setProperty('background-image', 'none', 'important');
+            diagnostics.composer = 'opaque';
+          } catch (error) {
+            diagnostics.composer = 'write failed';
+          }
+          return 1;
+        }
+        const inline = card.style;
+        if (!inline) return 0;
+        const rgb = baseRgb();
+        const solid = 'rgb(' + rgb[0] + ', ' + rgb[1] + ', ' + rgb[2] + ')';
+        const entry = captureComposerInline(card);
+        if (!entry) return 0;
+        opaqueComposer = entry;
+        opaqueComposerHistory.push(entry);
+        try {
+          inline.setProperty('background-color', solid, 'important');
+          inline.setProperty('background-image', 'none', 'important');
+          diagnostics.composer = 'opaque';
+        } catch (error) {
+          diagnostics.composer = 'write failed';
+        }
+        return 1;
+      }
+
+      function restoreOpaqueComposer() {
+        opaqueComposer = null;
+        diagnostics.composer = 'off';
+        const entries = opaqueComposerHistory.slice();
+        opaqueComposerHistory = [];
+        for (const saved of entries) restoreComposerEntry(saved);
       }
 
       function applyTokens() {
